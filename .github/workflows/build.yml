@@ -59,7 +59,6 @@ jobs:
           #include <Geode/utils/web.hpp>
           #include <Geode/utils/async.hpp>
           #include <algorithm>
-          #include <chrono>
           #include <random>
 
           using namespace geode::prelude;
@@ -346,7 +345,7 @@ jobs:
                   auto req = web::WebRequest();
                   req.header("Authorization", "Bearer " + key);
                   req.header("Content-Type", "application/json");
-                  req.timeout(std::chrono::seconds(90));
+                  req.timeout(asp::Duration::fromSecs(90));
                   req.bodyJSON(body);
                   status("Thinking... keep this open");
 
