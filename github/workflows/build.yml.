@@ -1,0 +1,421 @@
+name: Build AI Level Maker
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: Windows, os: windows-latest, target: Win64 }
+          - { name: Android32, os: ubuntu-latest, target: Android32 }
+          - { name: Android64, os: ubuntu-latest, target: Android64 }
+    name: ${{ matrix.config.name }}
+    runs-on: ${{ matrix.config.os }}
+    steps:
+      - name: Generate mod source
+        shell: bash
+        run: |
+          mkdir -p src
+
+          cat > mod.json <<'EOF'
+          {
+            "geode": "6.2.0",
+            "gd": { "win": "2.2091", "android": "2.2091" },
+            "id": "myname.ai-level-maker",
+            "name": "AI Level Maker",
+            "version": "v1.0.0",
+            "developer": "MyName",
+            "description": "Ask an AI in the editor to build layouts and decorate them.",
+            "settings": {
+              "api-key": { "type": "string", "name": "AI API Key", "default": "" },
+              "api-url": { "type": "string", "name": "API URL", "default": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" },
+              "model": { "type": "string", "name": "Model", "default": "gemini-flash-latest" }
+            }
+          }
+          EOF
+
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          project(AILevelMaker VERSION 1.0.0)
+          add_library(${PROJECT_NAME} SHARED src/main.cpp)
+          if (NOT DEFINED ENV{GEODE_SDK})
+              message(FATAL_ERROR "GEODE_SDK is not set")
+          endif()
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+          setup_geode_mod(${PROJECT_NAME})
+          EOF
+
+          cat > src/main.cpp <<'EOF'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/EditorUI.hpp>
+          #include <Geode/ui/Popup.hpp>
+          #include <Geode/ui/TextInput.hpp>
+          #include <Geode/utils/web.hpp>
+          #include <Geode/utils/async.hpp>
+          #include <algorithm>
+          #include <chrono>
+          #include <random>
+
+          using namespace geode::prelude;
+
+          struct Segment {
+              std::string mode = "cube";
+              double speed = 1;
+              int length = 50;
+              int difficulty = 5;
+              int bg[3] = {20, 20, 60};
+              int ground[3] = {10, 10, 40};
+          };
+
+          class Builder {
+              std::string m_out;
+              std::mt19937 m_rng{std::random_device{}()};
+              float m_x;
+              bool m_deco;
+              bool m_flying = false;
+
+              int rnd(int a, int b) { return std::uniform_int_distribution<int>(a, b)(m_rng); }
+
+              void obj(int id, float x, float y, bool flip = false) {
+                  m_out += fmt::format("1,{},2,{},3,{}{};", id, x, y, flip ? ",5,1" : "");
+              }
+              void color(int channel, int const* c) {
+                  m_out += fmt::format("1,899,2,{},3,375,7,{},8,{},9,{},10,0.5,23,{};",
+                      m_x, c[0], c[1], c[2], channel);
+              }
+              void decorate(float x, float low, float high) {
+                  if (!m_deco) return;
+                  int rods[] = {15, 16, 17};
+                  obj(rods[rnd(0, 2)], x, low);
+                  if (rnd(0, 2) == 0) obj(41, x, high);
+                  if (rnd(0, 3) == 0) obj(rnd(85, 87), x + 15, high + 45);
+              }
+
+              void cube(Segment const& s, float end, float speed, float t) {
+                  float jump = speed * 0.43f;
+                  while (m_x < end) {
+                      int kind = rnd(0, 5);
+                      if (kind == 0 && s.difficulty >= 6) {
+                          // long spike pit crossed with a yellow orb
+                          int n = static_cast<int>(jump * 1.4f / 30);
+                          for (int i = 0; i < n; i++) obj(8, m_x + i * 30, 15);
+                          obj(36, m_x + jump * 0.75f - 20, 63);
+                          m_x += jump * 2;
+                      } else if (kind == 1) {
+                          obj(1, m_x, 15);
+                          m_x += jump;
+                      } else {
+                          int most = s.speed < 1 ? 2 : 3;
+                          int n = std::clamp(1 + static_cast<int>(t * 2) + rnd(-1, 0), 1, most);
+                          for (int i = 0; i < n; i++) obj(8, m_x + i * 30, 15);
+                          m_x += jump + n * 15;
+                      }
+                      float gap = 150 - 110 * t + rnd(0, 30);
+                      decorate(m_x + gap / 2, 45, 195);
+                      m_x += gap;
+                  }
+              }
+
+              void ball(float end, float speed, float t) {
+                  float start = m_x;
+                  float space = speed * 0.45f + 150 - 100 * t;
+                  int count = std::max(2, static_cast<int>((end - start) / space));
+                  count -= count % 2; // even, so the player ends on the floor
+                  int width = 1 + static_cast<int>(t * 2);
+                  for (int i = 0; i < count; i++) {
+                      bool top = i % 2 == 1;
+                      for (int w = 0; w < width; w++)
+                          obj(8, m_x + w * 30, top ? 195 : 15, top);
+                      decorate(m_x + space / 2, top ? 15 : 195, 285);
+                      m_x += space;
+                  }
+                  for (float x = start - 60; x < m_x; x += 30) obj(1, x, 225);
+              }
+
+              void flying(Segment const& s, float end, float t, bool nextBall) {
+                  bool wave = s.mode == "wave";
+                  float effective = wave ? 110 - 65 * t : 170 - 90 * t;
+                  if (s.mode == "ufo") effective += 25;
+                  float half = (effective + 30) / 2;
+                  float y = 150, target = 150;
+                  int dir = rnd(0, 1) ? 1 : -1, run = 3;
+
+                  // entrance walls so the player cannot go around the corridor
+                  for (float w = 15; w < 300; w += 30)
+                      if (w < y - half || w > y + half) obj(1, m_x, w);
+
+                  while (m_x < end) {
+                      bool closing = end - m_x < 210;
+                      float goal = nextBall ? 120.f : 150.f;
+                      if (wave) {
+                          if (closing) {
+                              y += std::clamp(goal - y, -30.f, 30.f);
+                          } else {
+                              if (run-- <= 0 || y + dir * 30 > 225 || y + dir * 30 < 75) {
+                                  dir = -dir;
+                                  run = rnd(t > 0.7f ? 1 : 3, t > 0.7f ? 3 : 5);
+                              }
+                              y += dir * 30;
+                          }
+                      } else {
+                          if (run-- <= 0) {
+                              target = static_cast<float>(rnd(90, 210));
+                              run = rnd(5, 9);
+                          }
+                          float step = 6 + 9 * t;
+                          y += std::clamp((closing ? goal : target) - y, -step, step);
+                      }
+                      for (int layer = 0; layer < 2; layer++) {
+                          float off = half + 15 + layer * 30;
+                          if (y - off > 0) obj(1, m_x, y - off);
+                          if (y + off < 315) obj(1, m_x, y + off);
+                      }
+                      if (static_cast<int>(m_x / 30) % 4 == 0)
+                          decorate(m_x, std::max(15.f, y - half - 75), std::min(285.f, y + half + 75));
+                      m_x += 30;
+                  }
+              }
+
+          public:
+              Builder(float x, bool deco) : m_x(x), m_deco(deco) {}
+
+              std::string build(std::vector<Segment> const& plan) {
+                  for (size_t i = 0; i < plan.size(); i++) {
+                      auto const& s = plan[i];
+                      int mode = s.mode == "ship" ? 13 : s.mode == "ball" ? 47 :
+                          s.mode == "ufo" ? 111 : s.mode == "wave" ? 660 : 12;
+                      int portal = 201;
+                      float speed = 311.58f;
+                      if (s.speed < 1) { portal = 200; speed = 251.16f; }
+                      else if (s.speed >= 4) { portal = 1334; speed = 576; }
+                      else if (s.speed >= 3) { portal = 203; speed = 468; }
+                      else if (s.speed >= 2) { portal = 202; speed = 387.42f; }
+
+                      color(1000, s.bg);
+                      color(1001, s.ground);
+                      float py = m_flying ? (mode == 47 ? 120.f : 150.f) : 45.f;
+                      obj(10, m_x, py);
+                      obj(99, m_x + 30, py);
+                      obj(mode, m_x + 60, py);
+                      obj(portal, m_x + 90, py);
+                      m_x += 360; // safe runway
+
+                      float end = m_x + s.length * 30;
+                      float t = (s.difficulty - 1) / 9.f;
+                      bool fly = mode == 13 || mode == 111 || mode == 660;
+                      bool nextBall = i + 1 < plan.size() && plan[i + 1].mode == "ball";
+                      if (fly) flying(s, end, t, nextBall);
+                      else if (mode == 47) ball(end, speed, t);
+                      else cube(s, end, speed, t);
+                      m_flying = fly;
+                      m_x += 60;
+                  }
+                  return m_out;
+              }
+          };
+
+          static std::vector<Segment> localPlan(int difficulty) {
+              std::mt19937 rng{std::random_device{}()};
+              char const* modes[] = {"cube", "ship", "cube", "wave", "ball", "ufo"};
+              double speeds[] = {1, 2, 3};
+              std::vector<Segment> plan;
+              int count = difficulty >= 9 ? 12 : 7;
+              for (int i = 0; i < count; i++) {
+                  Segment s;
+                  s.mode = modes[i % 6];
+                  s.speed = difficulty >= 7 ? speeds[rng() % 3] : 1;
+                  s.length = 50 + rng() % 30;
+                  s.difficulty = difficulty;
+                  s.bg[0] = rng() % 100; s.bg[1] = rng() % 40; s.bg[2] = rng() % 120;
+                  plan.push_back(s);
+              }
+              return plan;
+          }
+
+          static std::vector<Segment> parsePlan(std::string const& text) {
+              std::vector<Segment> plan;
+              auto a = text.find('{');
+              auto b = text.rfind('}');
+              if (a == std::string::npos || b == std::string::npos || b < a) return plan;
+              auto parsed = matjson::parse(text.substr(a, b - a + 1));
+              if (parsed.isErr()) return plan;
+              auto root = parsed.unwrap();
+              if (!root["segments"].isArray()) return plan;
+              for (auto const& j : root["segments"]) {
+                  Segment s;
+                  s.mode = j["mode"].asString().unwrapOr("cube");
+                  s.speed = j["speed"].asDouble().unwrapOr(1);
+                  s.length = std::clamp<int>(j["length"].asInt().unwrapOr(50), 20, 150);
+                  s.difficulty = std::clamp<int>(j["difficulty"].asInt().unwrapOr(5), 1, 10);
+                  for (int i = 0; i < 3; i++) {
+                      if (j["bg"].isArray() && j["bg"].size() == 3)
+                          s.bg[i] = std::clamp<int>(j["bg"][i].asInt().unwrapOr(20), 0, 255);
+                      if (j["ground"].isArray() && j["ground"].size() == 3)
+                          s.ground[i] = std::clamp<int>(j["ground"][i].asInt().unwrapOr(20), 0, 255);
+                  }
+                  plan.push_back(s);
+                  if (plan.size() >= 30) break;
+              }
+              return plan;
+          }
+
+          class AIPopup : public Popup {
+              LevelEditorLayer* m_editor = nullptr;
+              TextInput* m_input = nullptr;
+              CCLabelBMFont* m_status = nullptr;
+              async::TaskHolder<web::WebResponse> m_task;
+              bool m_deco = false;
+
+              void status(char const* text) {
+                  m_status->setString(text);
+                  m_status->limitLabelWidth(320, 0.45f, 0.1f);
+              }
+
+              void place(std::vector<Segment> const& plan) {
+                  float x = 300;
+                  for (auto o : CCArrayExt<GameObject*>(m_editor->m_objects))
+                      x = std::max(x, o->getPositionX() + 300);
+                  auto data = Builder(x, m_deco).build(plan);
+                  m_editor->createObjectsFromString(data, true, true);
+                  status("Done! Close this and playtest.");
+              }
+
+              bool init(LevelEditorLayer* editor) {
+                  if (!Popup::init(360.f, 210.f)) return false;
+                  m_editor = editor;
+                  this->setTitle("AI Level Maker");
+
+                  m_input = TextInput::create(320.f, "Create an extreme demon layout", "chatFont.fnt");
+                  m_input->setCommonFilter(CommonFilter::Any);
+                  m_input->setMaxCharCount(300);
+                  m_mainLayer->addChildAtPosition(m_input, Anchor::Center, ccp(0, 30));
+
+                  m_status = CCLabelBMFont::create("Tell me what to build", "bigFont.fnt");
+                  m_status->setScale(0.45f);
+                  m_mainLayer->addChildAtPosition(m_status, Anchor::Center, ccp(0, -15));
+
+                  auto layout = CCMenuItemSpriteExtra::create(
+                      ButtonSprite::create("Layout"), this, menu_selector(AIPopup::onLayout));
+                  auto deco = CCMenuItemSpriteExtra::create(
+                      ButtonSprite::create("Decorated"), this, menu_selector(AIPopup::onDeco));
+                  m_buttonMenu->addChildAtPosition(layout, Anchor::Bottom, ccp(-70, 35));
+                  m_buttonMenu->addChildAtPosition(deco, Anchor::Bottom, ccp(70, 35));
+                  return true;
+              }
+
+              void onLayout(CCObject*) { generate(false); }
+              void onDeco(CCObject*) { generate(true); }
+
+              void generate(bool deco) {
+                  if (m_task.isPending()) return;
+                  std::string prompt = m_input->getString();
+                  auto low = string::toLower(prompt);
+                  m_deco = deco || low.find("decorat") != std::string::npos;
+                  auto key = Mod::get()->getSettingValue<std::string>("api-key");
+                  if (key.empty()) {
+                      int d = low.find("extreme") != std::string::npos ? 10 :
+                          low.find("easy") != std::string::npos ? 2 : 6;
+                      place(localPlan(d));
+                      status("Built offline (add an API key for AI)");
+                      return;
+                  }
+
+                  std::string system =
+                      "You design Geometry Dash levels. Reply with JSON only: "
+                      "{\"segments\":[{\"mode\":\"cube|ship|ball|ufo|wave\",\"speed\":0.5|1|2|3|4,"
+                      "\"length\":20-150,\"difficulty\":1-10,\"bg\":[r,g,b],\"ground\":[r,g,b]}]}. "
+                      "length is in blocks. An extreme demon has 12-20 segments, difficulty 9-10, "
+                      "length 60-100, speeds 2-4, varied modes and a clear colour theme per part. "
+                      "Pace it with build-ups and drops. Follow the user's request.";
+
+                  auto body = matjson::makeObject({
+                      {"model", Mod::get()->getSettingValue<std::string>("model")},
+                      {"messages", std::vector<matjson::Value>{
+                          matjson::makeObject({{"role", "system"}, {"content", system}}),
+                          matjson::makeObject({{"role", "user"}, {"content",
+                              prompt.empty() ? std::string("Create an extreme demon layout") : prompt}})
+                      }}
+                  });
+
+                  auto req = web::WebRequest();
+                  req.header("Authorization", "Bearer " + key);
+                  req.header("Content-Type", "application/json");
+                  req.timeout(std::chrono::seconds(90));
+                  req.bodyJSON(body);
+                  status("Thinking... keep this open");
+
+                  m_task.spawn(
+                      req.post(Mod::get()->getSettingValue<std::string>("api-url")),
+                      [this](web::WebResponse res) {
+                          if (!res.ok()) {
+                              log::error("AI error {}: {}", res.code(), res.string().unwrapOr(""));
+                              status(fmt::format("AI request failed (code {})", res.code()).c_str());
+                              return;
+                          }
+                          auto json = res.json().unwrapOr(matjson::Value());
+                          auto text = json["choices"][0]["message"]["content"].asString().unwrapOr("");
+                          auto plan = parsePlan(text);
+                          if (plan.empty()) {
+                              status("Bad AI reply, try again");
+                              return;
+                          }
+                          place(plan);
+                      });
+              }
+
+          public:
+              static AIPopup* create(LevelEditorLayer* editor) {
+                  auto ret = new AIPopup();
+                  if (ret->init(editor)) {
+                      ret->autorelease();
+                      return ret;
+                  }
+                  delete ret;
+                  return nullptr;
+              }
+          };
+
+          class $modify(AIEditorUI, EditorUI) {
+              bool init(LevelEditorLayer* editor) {
+                  if (!EditorUI::init(editor)) return false;
+                  auto spr = ButtonSprite::create("AI");
+                  spr->setScale(0.6f);
+                  auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(AIEditorUI::onAI));
+                  auto menu = CCMenu::create();
+                  menu->addChild(btn);
+                  auto size = CCDirector::get()->getWinSize();
+                  menu->setPosition(ccp(30, size.height - 80));
+                  menu->setID("ai-menu"_spr);
+                  this->addChild(menu, 100);
+                  return true;
+              }
+
+              void onAI(CCObject*) {
+                  if (auto popup = AIPopup::create(m_editorLayer)) popup->show();
+              }
+          };
+          EOF
+
+      - name: Build the mod
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          combine: true
+          target: ${{ matrix.config.target }}
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Level-Maker
+          path: ${{ steps.build.outputs.build-output }}
